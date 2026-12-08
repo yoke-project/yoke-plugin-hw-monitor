@@ -41,6 +41,12 @@ pub fn core_stat(line: &str) -> Option<CoreStat> {
     Some(CoreStat { core_index, busy_jiffies: total.saturating_sub(idle_jiffies), idle_jiffies })
 }
 
+/// A core's clock now, in MHz, from cpufreq — `scaling_cur_freq` is in kHz —; `None` where there is none.
+pub fn read_frequency_mhz(core: u32) -> Option<u32> {
+    let khz = fs::read_to_string(format!("/sys/devices/system/cpu/cpu{core}/cpufreq/scaling_cur_freq")).ok()?;
+    khz.trim().parse::<u64>().ok().map(|k| (k / 1000) as u32)
+}
+
 /// Reads RAM and swap from /proc/meminfo.
 pub fn read_memory_stats() -> io::Result<MemStat> {
     let content = fs::read_to_string("/proc/meminfo")?;

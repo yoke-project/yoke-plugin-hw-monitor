@@ -2,8 +2,9 @@
 
 A Yoke Plugin that watches the host's load: CPU, memory and pressure as streams, a snapshot, and two alarms.
 
-- Three streams, while each flows: `hw.cpu`, `hw.memory`, and `hw.pressure` — the load average and the
-  kernel's pressure figures, saying `"available": false` where the kernel has none.
+- Three streams, while each flows: `hw.cpu` — the aggregate usage, and each core's usage and, where the
+  kernel has cpufreq, its clock as `frequency_mhz` —, `hw.memory`, and `hw.pressure` — the load average and
+  the kernel's pressure figures, saying `"available": false` where the kernel has none.
 - The question `hw.snapshot`: the latest of each, without opening a stream.
 - Two occurrences: `hw.memory.low` (severity 50) and `hw.cpu.saturated` (severity 30), each once its
   threshold has held long enough, and again only after the figure has come back past it.

@@ -205,6 +205,9 @@ fn stamped(sample: &impl Serialize, at_ms: u64, sequence: u64) -> Value {
 pub struct CoreUsage {
     pub core_index: u32,
     pub usage_percent: f32,
+    /// The core's clock now, as cpufreq reads it; absent where the kernel has no cpufreq.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frequency_mhz: Option<u32>,
 }
 
 /// The payload of `hw.cpu`, as JSON.
@@ -241,7 +244,7 @@ pub fn cpu_sample(prev: &[proc::CoreStat], cur: &[proc::CoreStat]) -> Option<Cpu
             let total = (c.busy_jiffies + c.idle_jiffies).saturating_sub(p.busy_jiffies + p.idle_jiffies);
             let busy = c.busy_jiffies.saturating_sub(p.busy_jiffies);
             let usage = if total == 0 { 0.0 } else { 100.0 * busy as f32 / total as f32 };
-            CoreUsage { core_index: c.core_index, usage_percent: usage }
+            CoreUsage { core_index: c.core_index, usage_percent: usage, frequency_mhz: None }
         })
         .collect();
     let aggregate = cores.iter().map(|c| c.usage_percent).sum::<f32>() / cores.len() as f32;
@@ -375,7 +378,10 @@ impl Monitor {
         if let Some(cur) = cpu {
             let sample = cpu_sample(&self.prev_cpu, &cur);
             self.prev_cpu = cur;
-            if let Some(sample) = sample {
+            if let Some(mut sample) = sample {
+                for c in &mut sample.cores {
+                    c.frequency_mhz = proc::read_frequency_mhz(c.core_index);
+                }
                 self.sequence_cpu += 1;
                 let v = stamped(&sample, at, self.sequence_cpu);
                 self.last_cpu = Some(v.clone());
