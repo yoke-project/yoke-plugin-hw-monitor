@@ -12,10 +12,10 @@ date -u +%Y-%m-%dT%H:%M:%SZ > "$results/started"
 # shellcheck source=/dev/null
 source "$root/ci/probe.sh" # names PLUGIN, UNIT, CASE and defines probe
 
-finish() { # <verdict line>
-  echo "$1" | tee "$results/checks.txt"
+finish() { # <verdict line>...
+  printf '%s\n' "$@" | tee "$results/checks.txt"
   date -u +%Y-%m-%dT%H:%M:%SZ > "$results/finished"
-  [[ "$1" == pass* ]]
+  ! grep -qv '^pass' "$results/checks.txt"
   exit $?
 }
 
@@ -49,6 +49,7 @@ for _ in $(seq 1 30); do
 done
 grep -q 'is observable' "$work/run.log" || finish "FAIL  $CASE — the instance did not come up under $release: $(tail -n 3 "$work/run.log" | tr '\n' ' ')"
 if why="$(probe "$instance")"; then verdict="pass  $CASE"; else verdict="FAIL  $CASE — under $release: $why"; fi
+if why="$(history "$instance")"; then verdict2="pass  $HISTORY"; else verdict2="FAIL  $HISTORY — under $release: $why"; fi
 kill -INT "$running" 2>/dev/null
 for _ in $(seq 1 30); do kill -0 "$running" 2>/dev/null || break; sleep 1; done
-finish "$verdict"
+finish "$verdict" "$verdict2"

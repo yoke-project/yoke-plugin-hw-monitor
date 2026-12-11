@@ -215,7 +215,7 @@ checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
 name = "hw-monitor"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -884,9 +884,9 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "yoke-proto"
-version = "0.4.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b60fb6a1d6e8c9ff4c72e962f92f65295159c3a3ba4092a8dc8ae0c248d4be1"
+checksum = "d5d9d560d69b105dd6d556463aca16948875192a6ecb38fd38f6fb33a76d8ad7"
 dependencies = [
  "prost",
  "prost-types",
@@ -896,9 +896,9 @@ dependencies = [
 
 [[package]]
 name = "yoke-sdk"
-version = "0.6.1"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e252cb05a4cac75e2e856169e18a90e7803311d0793dd5fb1ab9afa891c62d0"
+checksum = "c3ec4dbb237cd85b4dc0a217cbda22417195046c2168094033afca6b093cc0fa"
 dependencies = [
  "hyper-util",
  "prost",

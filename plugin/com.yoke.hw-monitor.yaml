@@ -10,6 +10,7 @@ streams:
     tolerates_loss: true
 queries:
   - id: hw.snapshot
+  - id: hw.history
 occurrences:
   - id: hw.memory.low
   - id: hw.cpu.saturated
@@ -26,6 +27,9 @@ capabilities:
   - name: query.hw.snapshot.answer
     governs:
       query: hw.snapshot
+  - name: query.hw.history.answer
+    governs:
+      query: hw.history
   - name: event.hw.memory.low.report
     governs:
       occurrence: hw.memory.low

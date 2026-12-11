@@ -3,18 +3,22 @@
 //!
 //! `proc.rs` reads /proc; this file is the Plugin around it: what it declares, the samples it publishes,
 //! and what it does with an event of its Session. A stream is emitted only while the Core has it
-//! activated, so the unit keeps the set of active streams and the main loop emits on each tick.
+//! activated, so the unit keeps the set of active streams and the main loop emits on each tick. Every
+//! reading is also folded into its stream's history (`history.rs`), whether or not the stream flows.
 
 use std::collections::HashSet;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use yoke_sdk::base::Error;
 use yoke_sdk::plugin::{Capability, Declaration, Event, Object, Question, Stream};
 
+pub mod history;
 pub mod proc;
+
+use history::{History, Refusal, Series};
 
 pub const PLUGIN: &str = "com.yoke.hw-monitor";
 pub const CPU: &str = "hw.cpu";
@@ -22,6 +26,8 @@ pub const MEMORY: &str = "hw.memory";
 pub const PRESSURE: &str = "hw.pressure";
 /// The latest readings, as one answer.
 pub const SNAPSHOT: &str = "hw.snapshot";
+/// A stream's recent history, as one answer.
+pub const HISTORY: &str = "hw.history";
 /// Available memory below its threshold for long enough.
 pub const MEMORY_LOW: &str = "hw.memory.low";
 /// The CPU above its threshold for long enough.
@@ -37,6 +43,7 @@ pub fn declaration() -> Declaration {
         id: id.into(),
         tolerates_loss: true,
         tolerates_reorder: false,
+        ..Default::default()
     };
     let publish = |id: &str| Capability {
         name: format!("stream.{id}.publish"),
@@ -47,13 +54,14 @@ pub fn declaration() -> Declaration {
     Declaration {
         id: PLUGIN.into(),
         streams: vec![stream(CPU), stream(MEMORY), stream(PRESSURE)],
-        queries: vec![SNAPSHOT.into()],
+        queries: vec![SNAPSHOT.into(), HISTORY.into()],
         occurrences: vec![MEMORY_LOW.into(), CPU_SATURATED.into()],
         capabilities: vec![
             publish(CPU),
             publish(MEMORY),
             publish(PRESSURE),
             answer(SNAPSHOT),
+            answer(HISTORY),
             report(MEMORY_LOW),
             report(CPU_SATURATED),
         ],
@@ -72,21 +80,37 @@ pub struct Config {
     pub cpu_saturated_percent: f32,
     /// How long a threshold must hold before its alarm is reported.
     pub for_seconds: u64,
+    /// How far back each stream's history goes; 0 keeps none.
+    pub history_seconds: u64,
+    /// Whether the history keeps each core's usage beside the aggregate.
+    pub history_cores: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { interval_ms: 1000, memory_low_percent: 10.0, cpu_saturated_percent: 95.0, for_seconds: 30 }
+        Config {
+            interval_ms: 1000,
+            memory_low_percent: 10.0,
+            cpu_saturated_percent: 95.0,
+            for_seconds: 30,
+            history_seconds: 6 * 3600,
+            history_cores: false,
+        }
     }
 }
 
 impl Config {
-    /// `--interval-ms N`, `--memory-low-percent P`, `--cpu-saturated-percent P`, `--for-seconds N`; anything
-    /// else, or a value that does not read, leaves the default.
+    /// `--interval-ms N`, `--memory-low-percent P`, `--cpu-saturated-percent P`, `--for-seconds N`,
+    /// `--history-seconds N` and the flag `--history-cores`; anything else, or a value that does not read,
+    /// leaves the default.
     pub fn from_args(args: impl IntoIterator<Item = String>) -> Self {
         let mut c = Config::default();
         let mut args = args.into_iter();
         while let Some(a) = args.next() {
+            if a == "--history-cores" {
+                c.history_cores = true;
+                continue;
+            }
             let value = args.next();
             let value = value.as_deref();
             match a.as_str() {
@@ -94,6 +118,7 @@ impl Config {
                 "--memory-low-percent" => c.memory_low_percent = value.and_then(|v| v.parse().ok()).unwrap_or(c.memory_low_percent),
                 "--cpu-saturated-percent" => c.cpu_saturated_percent = value.and_then(|v| v.parse().ok()).unwrap_or(c.cpu_saturated_percent),
                 "--for-seconds" => c.for_seconds = value.and_then(|v| v.parse().ok()).unwrap_or(c.for_seconds),
+                "--history-seconds" => c.history_seconds = value.and_then(|v| v.parse().ok()).unwrap_or(c.history_seconds),
                 _ => {}
             }
         }
@@ -273,6 +298,9 @@ pub trait Acts {
     fn answer(&self, _q: &Question, _payload: Vec<u8>) -> impl Future<Output = Result<(), Error>> {
         async { Ok(()) }
     }
+    fn fail(&self, _q: &Question, _code: &str, _message: &str) -> impl Future<Output = Result<(), Error>> {
+        async { Ok(()) }
+    }
     fn report(&self, _occurrence: &str, _severity: u8, _line: &str) -> impl Future<Output = Result<(), Error>> {
         async { Ok(()) }
     }
@@ -284,6 +312,9 @@ impl Acts for yoke_sdk::plugin::Unit {
     }
     async fn answer(&self, q: &Question, payload: Vec<u8>) -> Result<(), Error> {
         yoke_sdk::plugin::Unit::answer(self, q, payload).await
+    }
+    async fn fail(&self, q: &Question, code: &str, message: &str) -> Result<(), Error> {
+        yoke_sdk::plugin::Unit::fail(self, &q.id, code, message).await
     }
     async fn report(&self, occurrence: &str, severity: u8, line: &str) -> Result<(), Error> {
         let severity = Some(yoke_sdk::plugin::Severity::of(severity));
@@ -309,6 +340,63 @@ pub struct Monitor {
     sequence_pressure: u64,
     memory_low: Alarm,
     cpu_saturated: Alarm,
+    /// Each stream's history, begun at its first reading where the application keeps one.
+    history_cpu: Option<History>,
+    history_memory: Option<History>,
+    history_pressure: Option<History>,
+}
+
+/// What `hw.history` takes.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryInput {
+    /// `hw.cpu`, `hw.memory` or `hw.pressure`.
+    pub stream: String,
+    /// The series wanted, by name; all when absent.
+    #[serde(default)]
+    pub series: Option<Vec<String>>,
+    /// The span back from now; all that is kept when absent.
+    #[serde(default)]
+    pub seconds: Option<u64>,
+    /// At most how many points a series.
+    #[serde(default)]
+    pub points: Option<usize>,
+}
+
+/// The series of `hw.cpu`: the aggregate, and each core's where the application asks for them.
+fn cpu_series(cores: usize, with_cores: bool) -> Vec<Series> {
+    let mut s = vec![Series::new("aggregate_usage_percent", Some("%"))];
+    if with_cores {
+        s.extend((0..cores).map(|i| Series::new(format!("cores.{i}.usage_percent"), Some("%"))));
+    }
+    s
+}
+
+fn memory_series() -> Vec<Series> {
+    vec![
+        Series::new("usage_percent", Some("%")),
+        Series::new("available_bytes", Some("B")),
+        Series::new("swap_used_bytes", Some("B")),
+    ]
+}
+
+fn pressure_series() -> Vec<Series> {
+    let mut s = vec![Series::new("load.0", None)];
+    for kind in ["cpu", "memory", "io"] {
+        for share in ["some_avg10", "full_avg10"] {
+            s.push(Series::new(format!("{kind}.{share}"), Some("%")));
+        }
+    }
+    s
+}
+
+fn pressure_values(p: &PressureSample) -> Vec<Option<f64>> {
+    let mut v = vec![p.load.map(|l| l[0])];
+    for psi in [&p.cpu, &p.memory, &p.io] {
+        v.push(psi.some_avg10);
+        v.push(psi.full_avg10);
+    }
+    v
 }
 
 impl Monitor {
@@ -320,8 +408,15 @@ impl Monitor {
         &self.config
     }
 
-    /// Answers `hw.snapshot` with the latest readings; nothing else is declared.
+    /// Answers `hw.snapshot` with the latest readings and `hw.history` with a stream's recent history;
+    /// nothing else is declared.
     pub async fn ask(&self, u: &impl Acts, q: &Question) -> Result<(), Error> {
+        if q.r#type == HISTORY {
+            return match self.history(&q.payload, now_ms()) {
+                Ok(v) => u.answer(q, v.to_string().into_bytes()).await,
+                Err((code, message)) => u.fail(q, code, &message).await,
+            };
+        }
         if q.r#type != SNAPSHOT {
             return Ok(());
         }
@@ -335,10 +430,61 @@ impl Monitor {
         u.answer(q, answer.to_string().into_bytes()).await
     }
 
-    /// One pressure reading: kept for the snapshot, and emitted where its stream flows.
+    /// The answer to `hw.history`, or the code and the message it is failed with.
+    pub fn history(&self, payload: &[u8], now: u64) -> Result<Value, (&'static str, String)> {
+        let payload = if payload.iter().all(u8::is_ascii_whitespace) { b"{}".as_slice() } else { payload };
+        let i: HistoryInput = serde_json::from_slice(payload).map_err(|e| {
+            let kind = match e.classify() {
+                serde_json::error::Category::Data => "a field is missing, unknown or of the wrong type",
+                _ => "it is not JSON",
+            };
+            ("invalid", format!("the payload is not what {HISTORY} takes: {kind}, at line {} column {}", e.line(), e.column()))
+        })?;
+        let kept = match i.stream.as_str() {
+            CPU => &self.history_cpu,
+            MEMORY => &self.history_memory,
+            PRESSURE => &self.history_pressure,
+            other => return Err(("not_found", format!("{other} is not a stream of {PLUGIN}: {CPU}, {MEMORY} or {PRESSURE}"))),
+        };
+        if self.config.history_seconds == 0 {
+            return Err(("unsupported", "the application keeps no history: --history-seconds is 0".into()));
+        }
+        let Some(h) = kept else {
+            // Nothing read yet: an empty history, at the sequence the stream is at.
+            return Ok(json!({
+                "schema": SCHEMA, "stream": i.stream, "sequence": 0, "since_ms": null,
+                "step_ms": self.config.interval_ms, "series": [],
+            }));
+        };
+        let mut v = h.answer(&i.stream, i.series.as_deref(), i.seconds, i.points, now).map_err(|r| match r {
+            Refusal::Invalid(m) => ("invalid", m),
+            Refusal::NotFound(m) => ("not_found", m),
+        })?;
+        v["schema"] = json!(SCHEMA);
+        Ok(v)
+    }
+
+    /// A history of these series for one stream, where the application keeps one.
+    fn begin(&self, series: Vec<Series>) -> Option<History> {
+        let span_ms = self.config.history_seconds.saturating_mul(1000);
+        (span_ms > 0).then(|| History::new(series, self.config.interval_ms, span_ms))
+    }
+
+    /// One pressure reading: kept for the snapshot and the history, and emitted where its stream flows.
     pub async fn tick_pressure(&mut self, u: &impl Acts, sample: PressureSample) -> Result<(), Error> {
+        self.tick_pressure_at(u, sample, now_ms()).await
+    }
+
+    /// One pressure reading taken at `at`.
+    pub async fn tick_pressure_at(&mut self, u: &impl Acts, sample: PressureSample, at: u64) -> Result<(), Error> {
         self.sequence_pressure += 1;
-        let v = stamped(&sample, now_ms(), self.sequence_pressure);
+        if self.history_pressure.is_none() {
+            self.history_pressure = self.begin(pressure_series());
+        }
+        if let Some(h) = &mut self.history_pressure {
+            h.record(at, self.sequence_pressure, &pressure_values(&sample));
+        }
+        let v = stamped(&sample, at, self.sequence_pressure);
         self.last_pressure = Some(v.clone());
         if self.is_active(PRESSURE) {
             return u.emit(PRESSURE, v.to_string().into_bytes()).await;
@@ -371,8 +517,18 @@ impl Monitor {
         cpu: Option<Vec<proc::CoreStat>>,
         memory: Option<proc::MemStat>,
     ) -> Result<(), Error> {
+        self.tick_at(u, cpu, memory, now_ms()).await
+    }
+
+    /// One tick whose readings were taken at `at`.
+    pub async fn tick_at(
+        &mut self,
+        u: &impl Acts,
+        cpu: Option<Vec<proc::CoreStat>>,
+        memory: Option<proc::MemStat>,
+        at: u64,
+    ) -> Result<(), Error> {
         // Each stream on its own: one that cannot be emitted on costs the other nothing.
-        let at = now_ms();
         let needed = self.config.readings();
         let mut first = Ok(());
         if let Some(cur) = cpu {
@@ -383,6 +539,16 @@ impl Monitor {
                     c.frequency_mhz = proc::read_frequency_mhz(c.core_index);
                 }
                 self.sequence_cpu += 1;
+                if self.history_cpu.is_none() {
+                    self.history_cpu = self.begin(cpu_series(sample.cores.len(), self.config.history_cores));
+                }
+                if let Some(h) = &mut self.history_cpu {
+                    let mut values = vec![Some(sample.aggregate_usage_percent as f64)];
+                    if self.config.history_cores {
+                        values.extend(sample.cores.iter().map(|c| Some(c.usage_percent as f64)));
+                    }
+                    h.record(at, self.sequence_cpu, &values);
+                }
                 let v = stamped(&sample, at, self.sequence_cpu);
                 self.last_cpu = Some(v.clone());
                 let limit = self.config.cpu_saturated_percent;
@@ -399,6 +565,17 @@ impl Monitor {
         if let Some(m) = memory {
             let sample = memory_sample(&m);
             self.sequence_memory += 1;
+            if self.history_memory.is_none() {
+                self.history_memory = self.begin(memory_series());
+            }
+            if let Some(h) = &mut self.history_memory {
+                let values = [
+                    Some(sample.usage_percent as f64),
+                    Some(sample.available_bytes as f64),
+                    Some(sample.swap_used_bytes as f64),
+                ];
+                h.record(at, self.sequence_memory, &values);
+            }
             let v = stamped(&sample, at, self.sequence_memory);
             self.last_memory = Some(v.clone());
             let available = if m.total_bytes == 0 { 100.0 } else { 100.0 * m.available_bytes as f32 / m.total_bytes as f32 };
